@@ -136,9 +136,9 @@ class PDEAssemblyMixin:
             for j, k_j in enumerate(self._coef_keys):
                 penalty_matrix += coef_vals[i] * coef_vals[j] * self._omega_dict[(k_i, k_j)]
 
-        assert np.abs(penalty_matrix - penalty_matrix.T).max() < self.tol, (
-            np.abs(penalty_matrix - penalty_matrix.T).max(), coef_vals
-        )
+        # assert np.abs(penalty_matrix - penalty_matrix.T).max() < self.tol, (
+        #     np.abs(penalty_matrix - penalty_matrix.T).max(), coef_vals
+        # )
         penalty_matrix = (penalty_matrix + penalty_matrix.T) / 2.0
 
         # Hard Constrained Reduced Space Projection

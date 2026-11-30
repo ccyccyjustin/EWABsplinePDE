@@ -89,7 +89,7 @@ def align_pde_params(
     # 1. Extract Coefficient Estimates and Variances
     if res is not None:
         if isinstance(res, pd.DataFrame):
-            res = res.mean(axis=0)
+            res = res.clip(-1e8, 1e8).median(axis=0)
         coef_mean = np.array([float(res.get(f'coef_mean_{i}', np.nan)) for i in range(K)])
 
         var_keys = [k for k in res.index if k.startswith('coef_var_')]
