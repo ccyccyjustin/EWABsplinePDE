@@ -1,0 +1,26 @@
+# Experiment outputs & generated debug datasets
+output/
+dataset/
+
+# Archive
+archive/
+
+# LaTeX build outputs
+*.tex
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.nav
+*.snm
+
+# Python, Jupyter, IDE & OS artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.idea/
+.DS_Store
+.Rhistory
