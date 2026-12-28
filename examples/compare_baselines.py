@@ -30,6 +30,7 @@ from scipy.spatial import Delaunay
 import util
 from Bsplines import tensor_prod
 from ewa import EWABSplinePDE
+from ewa_op import FunctionalEWABSplinePDE
 import run_example
 
 logging.disable(logging.CRITICAL)
@@ -42,7 +43,7 @@ if str(REPO_ROOT / "examples") not in sys.path:
 # =============================================================================
 # 1. Generalized Profiling Baselines (Identical Spline Basis, BCs, and Omega)
 # =============================================================================
-class FixedLambdaGenProf(EWABSplinePDE):
+class FixedLambdaGenProf(FunctionalEWABSplinePDE):
     """Ramsay et al. (2007) Generalized Profiling with fixed smoothing weight lambda."""
 
     def __init__(self, *args, fixed_lambda: float = 0.5, **kwargs):
@@ -55,7 +56,7 @@ class FixedLambdaGenProf(EWABSplinePDE):
         self.prior_ = np.array([1.0], dtype=float)
 
 
-class GCVGenProf(EWABSplinePDE):
+class GCVGenProf(FunctionalEWABSplinePDE):
     """Ramsay et al. (2007) Generalized Profiling with GCV-selected single lambda."""
 
     def fit(self, X, y):
@@ -163,15 +164,37 @@ def fit_weak_sindy_2d(
     trainable_idx,
     init_vals: np.ndarray,
     force_fn=None,
+    operators=None,
     n_test_1d: int = 12,
     radius_frac: float = 0.15,
     bump_power: int = 4,
     eiv_debias: bool = False,
 ):
-    """2D Weak-SINDy on scattered points with Delaunay weights & overlap-aware SEs."""
+    """2D Weak-SINDy on scattered points with Delaunay weights & overlap-aware SEs.
+    Supports both constant-coefficient derivative-tuple keys and FunctionalEWABSplinePDE
+    Operator/SubOperator lists (including piecewise-constant spatial weights).
+    """
     t0 = time.perf_counter()
     w_quad = _delaunay_quadrature_weights(X)
     (x0, x1), (y0, y1) = domain
+
+    # Precompute spatial weights and detect piecewise-constant subdomain indicators
+    # for functional operators so test bumps do not cross jump discontinuities in
+    # derivative terms (where integration by parts would omit an interface jump).
+    sub_weights = {}
+    pw_const_deriv_weights = []
+    if operators is not None:
+        for op_idx, op in enumerate(operators):
+            for s_idx, sub in enumerate(op.sub_operators):
+                if sub.weight_fn is not None:
+                    wv = np.asarray(sub.weight_fn(X), dtype=float).ravel()
+                    sub_weights[(op_idx, s_idx)] = wv
+                    if sum(sub.deriv_v) > 0 and len(np.unique(np.round(wv, 10))) <= 10:
+                        pw_const_deriv_weights.append(wv)
+        if pw_const_deriv_weights:
+            radius_frac = min(radius_frac, 0.10)
+            n_test_1d = max(n_test_1d, 16)
+
     rx, ry = radius_frac * (x1 - x0), radius_frac * (y1 - y0)
     centers = [
         (cx, cy)
@@ -180,28 +203,49 @@ def fit_weak_sindy_2d(
     ]
 
     m_ops = len(coef_keys)
-    Phi_ops = {k: [] for k in coef_keys}
+    Phi_ops = [[] for _ in range(m_ops)]
     Phi_00 = []
 
     for cx, cy in centers:
         bx0 = _bump_1d_deriv(X[:, 0], cx, rx, 0, bump_power)
         by0 = _bump_1d_deriv(X[:, 1], cy, ry, 0, bump_power)
         psi00 = bx0 * by0
-        if np.count_nonzero(psi00) < 10:
+        inside = psi00 > 0.0
+        if np.count_nonzero(inside) < 10:
             continue
+        if pw_const_deriv_weights and any(np.ptp(wv[inside]) > 1e-10 for wv in pw_const_deriv_weights):
+            continue
+
         Phi_00.append(w_quad * psi00)
-
         bx_c, by_c = {0: bx0}, {0: by0}
-        for key in coef_keys:
-            dx_o, dy_o = key
-            if dx_o not in bx_c:
-                bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
-            if dy_o not in by_c:
-                by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
-            sign = -1.0 if ((dx_o + dy_o) % 2 == 1) else 1.0
-            Phi_ops[key].append(sign * w_quad * bx_c[dx_o] * by_c[dy_o])
 
-    Phi_mats = [np.vstack(Phi_ops[k]) for k in coef_keys]
+        if operators is not None:
+            for op_idx, op in enumerate(operators):
+                row_op = np.zeros(len(X), dtype=float)
+                for s_idx, sub in enumerate(op.sub_operators):
+                    dx_o = sub.deriv_u[0] + sub.deriv_v[0]
+                    dy_o = sub.deriv_u[1] + sub.deriv_v[1]
+                    if dx_o not in bx_c:
+                        bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
+                    if dy_o not in by_c:
+                        by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
+                    sign = -1.0 if (sum(sub.deriv_v) % 2 == 1) else 1.0
+                    term = sign * sub.coeff * w_quad * bx_c[dx_o] * by_c[dy_o]
+                    if (op_idx, s_idx) in sub_weights:
+                        term = term * sub_weights[(op_idx, s_idx)]
+                    row_op += term
+                Phi_ops[op_idx].append(row_op)
+        else:
+            for op_idx, key in enumerate(coef_keys):
+                dx_o, dy_o = key
+                if dx_o not in bx_c:
+                    bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
+                if dy_o not in by_c:
+                    by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
+                sign = -1.0 if ((dx_o + dy_o) % 2 == 1) else 1.0
+                Phi_ops[op_idx].append(sign * w_quad * bx_c[dx_o] * by_c[dy_o])
+
+    Phi_mats = [np.vstack(Phi_ops[i]) for i in range(m_ops)]
     Phi_00_mat = np.vstack(Phi_00)
     M_test = Phi_00_mat.shape[0]
 
@@ -815,8 +859,9 @@ def _run_seed_all(seed, bench_name, n_train, sigma_frac, deg, weak_form, bias_co
         **pde_kwargs,
     )
 
+    ewa_cls = FunctionalEWABSplinePDE if 'operators' in pde_kwargs else EWABSplinePDE
     spline_specs = [
-        ("EWA (Ours)",       lambda: EWABSplinePDE(**common)),
+        ("EWA (Ours)",       lambda: ewa_cls(**common)),
         ("GenProf-GCV",      lambda: GCVGenProf(**common)),
         ("GenProf-Fix(0.05)", lambda: FixedLambdaGenProf(fixed_lambda=0.05, **common)),
         ("GenProf-Fix(0.95)", lambda: FixedLambdaGenProf(fixed_lambda=0.95, **common)),
@@ -854,6 +899,7 @@ def _run_seed_all(seed, bench_name, n_train, sigma_frac, deg, weak_form, bias_co
             trainable_idx=ref_model._trainable_idx,
             init_vals=ref_model._initial_coef_vals,
             force_fn=pde_kwargs.get('force', None),
+            operators=pde_kwargs.get('operators', None),
             eiv_debias=debias,
         )
         row = pd.Series({'n_obs': n_train, 'time_s': dt_ws})
@@ -896,6 +942,7 @@ def compare_baselines(
     method_names = list(out[0].keys())
     res_dict = {}
     param_dict = {}
+    model_cls = FunctionalEWABSplinePDE if 'operators' in pde_kwargs else EWABSplinePDE
     for mname in method_names:
         df_m = pd.DataFrame([o[mname] for o in out])
         df_m.index.name = "iter"
@@ -906,7 +953,7 @@ def compare_baselines(
             pde_kwargs=pde_kwargs,
             variables=mod.VARIABLES,
             dim=mod.DIM,
-            model_class=EWABSplinePDE,
+            model_class=model_cls,
         )
 
     res = pd.concat(res_dict, names=["method"])
