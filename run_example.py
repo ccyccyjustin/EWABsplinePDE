@@ -80,6 +80,8 @@ def align_pde_params(
     if model is None:
         if pde_kwargs is None or variables is None or dim is None or model_class is None:
             raise ValueError("Must provide either 'model' or ('pde_kwargs', 'variables', 'dim').")
+        if 'operators' in pde_kwargs and model_class is EWABSplinePDE:
+            model_class = FunctionalEWABSplinePDE
         model = model_class(dim=dim, variables=variables, **pde_kwargs)
         model._parse_physics_configuration()
 
