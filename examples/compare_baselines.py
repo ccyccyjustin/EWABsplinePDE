@@ -27,6 +27,11 @@ from joblib import Parallel, delayed
 from scipy.linalg import eigh
 from scipy.spatial import Delaunay
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _p in (REPO_ROOT, REPO_ROOT / "examples"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 import util
 from Bsplines import tensor_prod
 from ewa import EWABSplinePDE
@@ -34,10 +39,6 @@ from ewa_op import FunctionalEWABSplinePDE
 import run_example
 
 logging.disable(logging.CRITICAL)
-
-REPO_ROOT = Path(__file__).resolve().parent
-if str(REPO_ROOT / "examples") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "examples"))
 
 
 # =============================================================================
@@ -974,10 +975,10 @@ def compare_baselines(
 
 
 if __name__ == "__main__":
-    home_dir = Path.home()
-    proj_dir = home_dir / 'PycharmProjects' / 'EWABsplinePDE'
+    proj_dir = REPO_ROOT
     folder = proj_dir / 'examples'
-    sys.path.append(str(folder))
+    if str(folder) not in sys.path:
+        sys.path.append(str(folder))
 
     # filenames = [f.stem for f in folder.glob('*.py') if (f.name.endswith('Dir.py')
     #                                                      or f.name.endswith('Neu.py'))
