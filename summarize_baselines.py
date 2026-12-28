@@ -138,13 +138,18 @@ def load_multibench_results(
             if m not in method_order:
                 method_order.append(m)
 
+        model_cls = (
+            run_example.FunctionalEWABSplinePDE
+            if "operators" in pde_kwargs
+            else EWABSplinePDE
+        )
         ref_pdf = run_example.align_pde_params(
             true_params,
             res=res.xs(methods[0], level=0),
             pde_kwargs=pde_kwargs,
             variables=mod.VARIABLES,
             dim=mod.DIM,
-            model_class=EWABSplinePDE,
+            model_class=model_cls,
         )
         trainable_rows = ref_pdf[ref_pdf["Role"].astype(str).str.lower() == "trainable"]
 
