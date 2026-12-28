@@ -3,6 +3,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
+from scipy.special import logsumexp
 from scipy.stats import norm
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.utils.validation import check_X_y, check_array, check_is_fitted
@@ -65,7 +67,10 @@ class EWABSplinePDE(
         tol: float = 1e-8,
         sparse: bool = True,
         max_eigfunc: int = None,
+        bc_mode: str = "hard",
+        bc_tau_grid: Optional[np.ndarray] = None,
     ):
+        assert bc_mode in ("hard", "soft"), "bc_mode must be 'hard' or 'soft'."
         self.dim = dim
         self.deg = deg
         self.variables = variables or [str(i) for i in range(dim)]
@@ -99,6 +104,8 @@ class EWABSplinePDE(
         self.spline_objs = None
         self.sparse = sparse
         self.max_eigfunc = max_eigfunc
+        self.bc_mode = bc_mode
+        self.bc_tau_grid = bc_tau_grid
 
     # ------------------------------------------------------------------
     # Physics Configuration Parsing
@@ -284,6 +291,137 @@ class EWABSplinePDE(
         self.prior_ = prior / prior.sum()
         self.lam_grid_ = lam_grid
 
+    def _fit_ewa_soft_bc(self, penalty_matrix, forcing_vector, G_norm):
+        """2D joint (lambda, tau) EWA over soft BC penalty weights scored by interior SURE."""
+        n = self.n_train
+        m = G_norm.shape[0]
+        if getattr(self, '_L_G_', None) is None:
+            G_dense = G_norm.toarray() if sp.issparse(G_norm) else np.asarray(G_norm, dtype=float)
+            self._L_G_ = np.linalg.cholesky(G_dense)
+
+            P_tr = float(penalty_matrix.diagonal().sum() if sp.issparse(penalty_matrix) else np.trace(penalty_matrix))
+            bc_tr = float(self.P_bc_.diagonal().sum())
+            scale_bc = (P_tr / bc_tr) if (P_tr > 0.0 and bc_tr > 0.0) else 1.0
+            self._P_bc_scaled_ = scale_bc * self.P_bc_
+            self._v_bc_scaled_ = scale_bc * self.v_bc_
+
+        tau_grid = (
+            np.asarray(self.bc_tau_grid, dtype=float)
+            if self.bc_tau_grid is not None
+            else np.concatenate(([0.0], np.geomspace(1e-6, 1e4, 11)))
+        )
+        P_bc_mat = self._P_bc_scaled_ if sp.issparse(penalty_matrix) else self._P_bc_scaled_.toarray()
+        log_prior_lam = np.log(np.maximum(self.prior_, 1e-300))
+
+        slices = []
+        log_Z = np.empty(len(tau_grid), dtype=float)
+        for k, tau in enumerate(tau_grid):
+            P_k = penalty_matrix + tau * P_bc_mat if tau > 0.0 else penalty_matrix
+            v_k = forcing_vector + tau * self._v_bc_scaled_ if tau > 0.0 else forcing_vector
+            if (self.max_eigfunc is not None) and (m > 3000):
+                k_eig = min(min(self.max_eigfunc, m - 1), 3000)
+                evals, evecs = util.compute_smallest_eigenvectors(P_k, G_norm, k_eig)
+            else:
+                evals, evecs = util.orthogonalize_basis(G_norm, P_k)
+            s_k = np.maximum(evals, 0.0)
+            U_k = self.B_data_reduced_ @ evecs
+            f_p_k = evecs.T @ v_k
+            res_k = util.fit_ewa_helper(
+                y_fit=self.y_adj_, force_proj=f_p_k, U=U_k, V=evecs, s=s_k,
+                lam_vec=self.lam_grid_, prior=self.prior_,
+                gamma_mult=self.gamma_mult, sigma_est=self.sigma_est_,
+            )
+            log_Z[k] = float(logsumexp(-res_k['sure_est'] / res_k['gamma'] + log_prior_lam))
+            slices.append((tau, evecs, U_k, s_k, f_p_k, res_k))
+
+        log_W = log_Z - logsumexp(log_Z)
+        W_tau = np.exp(log_W)
+        self.bc_tau_weights_ = dict(zip(tau_grid, W_tau))
+        self._soft_bc_slices_ = [
+            (tau, W_k, V_k, s_k, f_p_k, res_k)
+            for (tau, V_k, _, s_k, f_p_k, res_k), W_k in zip(slices, W_tau)
+        ]
+
+        beta_ewa = sum(W_k * res_k['beta'] for (_, _, _, _, _, res_k), W_k in zip(slices, W_tau))
+        trace_hat = float(sum(W_k * res_k['trace_hat'] for (_, _, _, _, _, res_k), W_k in zip(slices, W_tau)))
+        w_lam = sum(W_k * res_k['weights'] for (_, _, _, _, _, res_k), W_k in zip(slices, W_tau))
+        fhat_ewa = np.asarray(self.B_data_reduced_ @ beta_ewa, dtype=float).ravel()
+        rss = float(np.sum((fhat_ewa - self.y_adj_) ** 2))
+        sigma_est = float(np.sqrt(rss / (n - trace_hat)))
+
+        S_beta = sum(
+            W_k * ((V_k * res_k['shrink_weight'][None, :]) @ V_k.T)
+            for (_, V_k, _, _, _, res_k), W_k in zip(slices, W_tau)
+            if W_k > 1e-12
+        )
+        self.Vw = S_beta @ self._L_G_
+        self.beta_full_ = beta_ewa
+
+        best_k = int(np.argmax(W_tau))
+        _, self.V_, self.U_, self.s_, self.force_proj, best_res = slices[best_k]
+        self.s_raw_ = self.s_
+        return {
+            'gamma': best_res['gamma'],
+            'lam_used': self.lam_grid_,
+            'lam_best': self.lam_grid_[int(np.argmax(w_lam))],
+            'weights': w_lam,
+            'tau_weights': W_tau,
+            'fhat_ewa': fhat_ewa,
+            'alpha_hat': best_res['alpha_hat'],
+            'trace_hat': trace_hat,
+            'shrink_weight': best_res['shrink_weight'],
+            'beta': beta_ewa,
+            'sigma_est': sigma_est,
+        }
+
+    def _solve_field_ewa_step(self, coef_vals: np.ndarray):
+        """Runs one field/EWA pass at coef_vals, updating ewa_res_, GEVP state, beta_full_, and Vw."""
+        n = self.n_train
+        penalty_matrix, forcing_vector = self._build_penalty_and_force(coef_vals)
+        G_norm = self.G_reduced_ / n
+        m = G_norm.shape[0]
+
+        if self._use_soft_bc:
+            self.ewa_res_ = self._fit_ewa_soft_bc(penalty_matrix, forcing_vector, G_norm)
+            self.sigma_est_ = self.ewa_res_['sigma_est']
+            return
+
+        if (self.max_eigfunc is not None) and (m > 3000):
+            k = min(min(self.max_eigfunc, m - 1), 3000)
+            evals, evecs = util.compute_smallest_eigenvectors(penalty_matrix, G_norm, k)
+            d = evecs.T @ self.B_data_reduced_.T @ self.y_adj_ / n
+            var_exp = np.cumsum(d ** 2)
+            var_exp = (var_exp + self.sigma_est_ ** 2) / np.mean(self.y_adj_ ** 2)
+            logger.info(f'{var_exp[-1]:.2%} Var Explained with {k} basis')
+        else:
+            evals, evecs = util.orthogonalize_basis(G_norm, penalty_matrix)
+
+        self.V_, self.s_raw_ = evecs, evals
+        self.U_ = self.B_data_reduced_ @ self.V_
+
+        # Project Forcing Vector into Orthogonal Space
+        self.force_proj = self.V_.T @ forcing_vector
+        self.s_ = np.maximum(self.s_raw_, 0.0)
+        logger.info('Eigvals: ' + ', '.join([f'{s:.4f}' for s in self.s_raw_[:8]]))
+
+        # Fit EWA Model
+        self.ewa_res_ = util.fit_ewa(
+            y=self.y_adj_, ftrue=self.y_adj_, U=self.U_, V=self.V_, s=self.s_,
+            lam_vec=self.lam_grid_, prior=self.prior_,
+            sigma_est=self.sigma_est_, gamma_mult=self.gamma_mult,
+            force_proj=self.force_proj,
+        )
+        self.sigma_est_ = self.ewa_res_['sigma_est']
+
+        # Construct the rigid physical surrogate
+        beta_I = self.ewa_res_['beta']
+        if len(self.boundary_conditions) > 0:
+            self.beta_full_ = self.T_matrix_ @ beta_I + self.d_vec_
+            self.Vw = (self.T_matrix_ @ self.V_) * self.ewa_res_['shrink_weight']
+        else:
+            self.beta_full_ = beta_I
+            self.Vw = self.V_ * self.ewa_res_['shrink_weight']
+
     # ------------------------------------------------------------------
     # Fit & Prediction
     # ------------------------------------------------------------------
@@ -299,6 +437,8 @@ class EWABSplinePDE(
         self.locate_boundary_idx()
         self.precompute_forcing_components()
         self.add_boundary_conditions(self.boundary_conditions)
+        self._use_soft_bc = (self.bc_mode == "soft") and (self.P_bc_ is not None)
+        self._L_G_ = None
 
         # Project Data Loss into the Unconstrained Space
         if len(self.boundary_conditions) > 0:
@@ -310,52 +450,16 @@ class EWABSplinePDE(
             self.G_reduced_ = self.G_
             self.y_adj_ = y
 
-        coef_vals = self._initial_coef_vals
+        coef_vals = self._initial_coef_vals.copy()
+        coef_mean = coef_vals.copy()
         self.fit_stats = {}
         converged = False
+        synced = False
         start_converge = False
 
         # Block Coordinate Descent for Physics Parameters
         for iteration in range(self.max_iter):
-            penalty_matrix, forcing_vector = self._build_penalty_and_force(coef_vals)
-            G_norm = self.G_reduced_ / n
-            m = G_norm.shape[0]
-
-            if (self.max_eigfunc is not None) and (m > 3000):
-                k = min(min(self.max_eigfunc, m - 1), 3000)
-                evals, evecs = util.compute_smallest_eigenvectors(penalty_matrix, G_norm, k)
-                d = evecs.T @ self.B_data_reduced_.T @ self.y_adj_ / n
-                var_exp = np.cumsum(d ** 2)
-                var_exp = (var_exp + self.sigma_est_ ** 2) / np.mean(self.y_adj_ ** 2)
-                logger.info(f'{var_exp[-1]:.2%} Var Explained with {k} basis')
-            else:
-                evals, evecs = util.orthogonalize_basis(G_norm, penalty_matrix)
-
-            self.V_, self.s_raw_ = evecs, evals
-            self.U_ = self.B_data_reduced_ @ self.V_
-
-            # Project Forcing Vector into Orthogonal Space
-            self.force_proj = self.V_.T @ forcing_vector
-            self.s_ = np.maximum(self.s_raw_, 0.0)
-            logger.info('Eigvals: ' + ', '.join([f'{s:.4f}' for s in self.s_raw_[:8]]))
-
-            # Fit EWA Model
-            self.ewa_res_ = util.fit_ewa(
-                y=self.y_adj_, ftrue=self.y_adj_, U=self.U_, V=self.V_, s=self.s_,
-                lam_vec=self.lam_grid_, prior=self.prior_,
-                sigma_est=self.sigma_est_, gamma_mult=self.gamma_mult,
-                force_proj=self.force_proj,
-            )
-            self.sigma_est_ = self.ewa_res_['sigma_est']
-
-            # Construct the rigid physical surrogate
-            beta_I = self.ewa_res_['beta']
-            if len(self.boundary_conditions) > 0:
-                self.beta_full_ = self.T_matrix_ @ beta_I + self.d_vec_
-                self.Vw = (self.T_matrix_ @ self.V_) * self.ewa_res_['shrink_weight']
-            else:
-                self.beta_full_ = beta_I
-                self.Vw = self.V_ * self.ewa_res_['shrink_weight']
+            self._solve_field_ewa_step(coef_vals)
 
             gram_matrices, proj_vec, _ = self.compute_theta_system_pde(
                 self._omega_dict,
@@ -366,6 +470,7 @@ class EWABSplinePDE(
             )
 
             if converged:
+                synced = True
                 break
 
             if not (self.accelerate and start_converge):
@@ -396,6 +501,10 @@ class EWABSplinePDE(
                 physics_loss, n * self.sigma_est_ ** 2, lamb_lq, lamb_mean, lamb_uq
             ])
 
+            if len(self._trainable_idx) == 0:
+                synced = True
+                break
+
             # Check Convergence
             old_theta_T = coef_vals[self._trainable_idx]
             new_theta_T = coef_mean[self._trainable_idx]
@@ -408,6 +517,10 @@ class EWABSplinePDE(
                 logger.info("Physics parameters converged.")
                 converged = True
 
+        # Synchronize field/EWA state with final coef_mean if max_iter exited before break
+        if not synced:
+            self._solve_field_ewa_step(coef_vals)
+
         # Finalize Fitted State
         self.deriv_coef = {self.deriv_map[self._coef_keys[i]]: v for i, v in enumerate(coef_vals)}
         self.coef_mean = coef_mean
@@ -416,8 +529,14 @@ class EWABSplinePDE(
             self.coef_mean, self.ewa_res_, self.y_adj_, self.force_proj,
             lam_vec=self.lam_grid_, U=self.U_, V=self.V_, s=self.s_,
         )
-        bread_inv = np.linalg.inv(self.bread_matrix)
-        self.coef_var = bread_inv @ self.meat_matrix @ bread_inv.T
+        if len(self._trainable_idx) > 0:
+            try:
+                bread_inv = np.linalg.inv(self.bread_matrix)
+            except np.linalg.LinAlgError:
+                bread_inv = np.linalg.pinv(self.bread_matrix, rcond=self.tol)
+            self.coef_var = bread_inv @ self.meat_matrix @ bread_inv.T
+        else:
+            self.coef_var = np.zeros((0, 0), dtype=float)
         self.fit_stats = pd.DataFrame(
             self.fit_stats, index=['pde_loss', 'fit_loss', 'w_lq', 'w_mean', 'w_uq']
         ).T.rename_axis('iter')

@@ -61,6 +61,8 @@ class PDEAssemblyMixin:
         K_full = np.zeros((self.total_n_splines, self.total_n_splines), dtype=float)
         for test_d, trial_d, sign in self._weak_deriv_splits(k_u):
             K_part = self.compute_K_uv(test_d, trial_d)
+            if sp.issparse(K_part):
+                K_part = K_part.toarray()
             K_full += sign * K_part
         return K_full
 
@@ -116,10 +118,12 @@ class PDEAssemblyMixin:
 
         self.F_g_dict = {}
         for i, u in enumerate(self._coef_keys):
-            H_u = self.compute_K_uv(self._zero_deriv, u)
             if self.weak_form:
+                H_u = self.compute_Weak_K_u(u)
                 H_u = self.gram[:, self.idx_I] @ self.gram_int_inv @ H_u[self.idx_I, :]
-            self.F_g_dict[i] = H_u.T @ w
+            else:
+                H_u = self.compute_K_uv(self._zero_deriv, u)
+            self.F_g_dict[i] = np.asarray(H_u.T @ w, dtype=float).ravel()
 
         self.force_norm = w.T @ self.gram @ w
 

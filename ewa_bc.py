@@ -125,6 +125,8 @@ class BoundaryConditionMixin:
             The boundary constants offset vector.
         """
         M_total = self.total_n_splines
+        self.P_bc_ = None
+        self.v_bc_ = None
 
         if len(bc_dict) == 0:
             self.idx_B_BC = np.array([], dtype=int)
@@ -183,6 +185,19 @@ class BoundaryConditionMixin:
             (vals_A, (rows_A, cols_A)), shape=(eq_counter, M_total), dtype=float
         )
         c_full = np.array(c_eqs, dtype=float)
+
+        if getattr(self, 'bc_mode', 'hard') == 'soft':
+            self.P_bc_ = A_csr.T @ A_csr
+            self.v_bc_ = np.asarray(A_csr.T @ c_full, dtype=float).ravel()
+            self.idx_B_BC = np.array([], dtype=int)
+            self.idx_I_BC = np.arange(M_total, dtype=int)
+            self.T_matrix_ = (
+                sp.eye(M_total, format="csr", dtype=np.float64)
+                if self.sparse
+                else np.eye(M_total)
+            )
+            self.d_vec_ = np.zeros(M_total)
+            return self.T_matrix_, self.d_vec_
 
         if self.sparse:
             n_I = len(self.idx_I_BC)
