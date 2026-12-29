@@ -23,6 +23,7 @@ import pandas as pd
 
 import run_example
 from ewa import EWABSplinePDE
+import ewa_nl  # registers NonlinearEWABSplinePDE dispatcher on run_example.FunctionalEWABSplinePDE
 
 logging.disable(logging.CRITICAL)
 
@@ -30,9 +31,10 @@ REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT / "examples") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "examples"))
 
-# Canonical order of the 11 constant-coefficient PDEs (matching LinearPDEExp.ipynb)
+# Canonical order of the 12 linear/functional PDEs (matching LinearPDEDemo.ipynb)
 CONST_COEF_BENCHMARKS = [
     "AnisoHelmholtzDir",
+    "NuclearDir",
     "WaveDir",
     "TransportDir",
     "CornerSingDir",
@@ -45,9 +47,22 @@ CONST_COEF_BENCHMARKS = [
     "CollinHarmNeu",
 ]
 
+NONLINEAR_BENCHMARKS = [
+    "BurgersDir",
+    "BurgersTravelDir",
+    "BurgersDeltaDir",
+    "BurgersNWaveDir",
+    "KdVDir",
+    "ReactionDiffusionDir",
+]
+
 SHORT_METHOD_LABELS = {
     "EWA (Ours)": "EWA (Ours)",
+    "EWA-GN (Ours)": "EWA-GN (Ours)",
+    "EWA-Picard": "EWA-Picard",
+    "GenProf-REML": "GenProf-REML",
     "GenProf-GCV": "GenProf-GCV",
+    "TwoStage-Spline": "TwoStage",
     "GenProf-Fix(0.05)": "GenProf-Fix(0.05)",
     "GenProf-Fix(0.95)": "GenProf-Fix(0.95)",
     "Weak-SINDy (OLS)": "W-SINDy (OLS)",
@@ -116,7 +131,8 @@ def load_multibench_results(
     """Loads all completed `{bench}_n{n}_res.{pkl,csv}` files and computes tidy parameter & field summaries."""
     save_dir = Path(save_dir)
     if benches is None:
-        benches = [b for b in CONST_COEF_BENCHMARKS if _load_res_file(save_dir, b, n) is not None]
+        all_candidates = CONST_COEF_BENCHMARKS + NONLINEAR_BENCHMARKS
+        benches = [b for b in all_candidates if _load_res_file(save_dir, b, n) is not None]
     if not benches:
         raise FileNotFoundError(f"No '*_n{n}_res.pkl' or '.csv' files found in {save_dir}")
 
@@ -803,11 +819,13 @@ def summarize_multibench(
     )
 
     n_benches = field_df["Benchmark"].nunique()
+    hi_method = "EWA-GN (Ours)" if "EWA-GN (Ours)" in method_order else "EWA (Ours)"
     fig = plot_multibench_heatmaps(
         param_df, field_df, method_order,
-        title=f"Multi-Benchmark PDE Comparison Summary ({n_benches} Constant-Coefficient PDEs, n={n})",
+        title=f"Multi-Benchmark PDE Comparison Summary ({n_benches} PDEs, n={n})",
         save_path=save_dir / f"multibench_heatmap_n{n}.jpg",
         show=show,
+        highlight_method=hi_method,
     )
 
     return {

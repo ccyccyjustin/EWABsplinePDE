@@ -36,13 +36,14 @@ import util
 from Bsplines import tensor_prod
 from ewa import EWABSplinePDE
 from ewa_op import FunctionalEWABSplinePDE
+from ewa_nl import NonlinearEWABSplinePDE, NonlinearOperator, NonlinearSubOperator
 import run_example
 
 logging.disable(logging.CRITICAL)
 
 
 # =============================================================================
-# 1. Generalized Profiling Baselines (Identical Spline Basis, BCs, and Omega)
+# 1. Generalized Profiling & Two-Stage Spline Baselines (Identical Basis & BCs)
 # =============================================================================
 class FixedLambdaGenProf(FunctionalEWABSplinePDE):
     """Ramsay et al. (2007) Generalized Profiling with fixed smoothing weight lambda."""
@@ -57,14 +58,18 @@ class FixedLambdaGenProf(FunctionalEWABSplinePDE):
         self.prior_ = np.array([1.0], dtype=float)
 
 
-class GCVGenProf(FunctionalEWABSplinePDE):
-    """Ramsay et al. (2007) Generalized Profiling with GCV-selected single lambda."""
+class _SpectralSelectMixin:
+    """Mixin replacing EWA Gibbs weights with a single-lambda spectral selector (GCV or REML)."""
+
+    def _select_lambda_idx(self, y_in, d, s, f_p, lam_vec, omega_mat, sm_mat, H_r) -> int:
+        raise NotImplementedError
 
     def fit(self, X, y):
         orig_fit_ewa = util.fit_ewa
         sig = inspect.signature(orig_fit_ewa)
+        selector = self._select_lambda_idx
 
-        def _gcv_fit_ewa(*args, **kwargs):
+        def _selected_fit_ewa(*args, **kwargs):
             res = orig_fit_ewa(*args, **kwargs)
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
@@ -84,39 +89,227 @@ class GCVGenProf(FunctionalEWABSplinePDE):
             sm_mat = res['shrinkage_matrix']
             H_r = (lam_vec[None, :] * sm_mat) * ((s * d - f_p)[:, None])
 
-            # Exact spectral GCV criterion across the candidate lambda grid
-            y_perp_sq = max(float(np.dot(y_in, y_in) - n * np.dot(d, d)), 0.0)
-            rss_all = y_perp_sq + n * np.sum(H_r ** 2, axis=0)
-            df_all = np.sum(omega_mat, axis=0)
-            denom = np.maximum(1.0 - df_all / n, 1e-8)
-            gcv = (rss_all / n) / (denom ** 2)
-            m_best = int(np.argmin(gcv))
+            m_best = int(selector(y_in, d, s, f_p, lam_vec, omega_mat, sm_mat, H_r))
 
-            w_gcv = np.zeros_like(res['weights'])
-            w_gcv[m_best] = 1.0
-            alpha_gcv = d - H_r[:, m_best]
-            beta_gcv = V @ alpha_gcv
-            fhat_gcv = U @ alpha_gcv
-            df_gcv = float(df_all[m_best])
-            rss_gcv = float(np.sum((fhat_gcv - y_in) ** 2))
-            sigma_gcv = float(np.sqrt(rss_gcv / max(n - df_gcv, 1.0)))
+            w_sel = np.zeros_like(res['weights'])
+            w_sel[m_best] = 1.0
+            alpha_sel = d - H_r[:, m_best]
+            beta_sel = V @ alpha_sel
+            fhat_sel = U @ alpha_sel
+            df_sel = float(np.sum(omega_mat[:, m_best]))
+            rss_sel = float(np.sum((fhat_sel - y_in) ** 2))
+            sigma_sel = float(np.sqrt(rss_sel / max(n - df_sel, 1.0)))
 
             # Overwrite exact util.fit_ewa keys consumed by ewa.py & ewa_inference.py
-            res['weights'] = w_gcv
+            res['weights'] = w_sel
             res['shrink_weight'] = omega_mat[:, m_best].copy()
-            res['alpha_hat'] = alpha_gcv
-            res['beta'] = beta_gcv
-            res['fhat_ewa'] = fhat_gcv
-            res['trace_hat'] = df_gcv
+            res['alpha_hat'] = alpha_sel
+            res['beta'] = beta_sel
+            res['fhat_ewa'] = fhat_sel
+            res['trace_hat'] = df_sel
             res['lam_best'] = float(lam_vec[m_best])
-            res['sigma_est'] = sigma_gcv
+            res['sigma_est'] = sigma_sel
             return res
 
-        util.fit_ewa = _gcv_fit_ewa
+        util.fit_ewa = _selected_fit_ewa
         try:
             return super().fit(X, y)
         finally:
             util.fit_ewa = orig_fit_ewa
+
+
+class _GCVSelectMixin(_SpectralSelectMixin):
+    """Exact spectral Generalized Cross-Validation (GCV) selector."""
+
+    def _select_lambda_idx(self, y_in, d, s, f_p, lam_vec, omega_mat, sm_mat, H_r) -> int:
+        n = len(y_in)
+        y_perp_sq = max(float(np.dot(y_in, y_in) - n * np.dot(d, d)), 0.0)
+        rss_all = y_perp_sq + n * np.sum(H_r ** 2, axis=0)
+        df_all = np.sum(omega_mat, axis=0)
+        denom = np.maximum(1.0 - df_all / n, 1e-8)
+        gcv = (rss_all / n) / (denom ** 2)
+        return int(np.argmin(gcv))
+
+
+class _REMLSelectMixin(_SpectralSelectMixin):
+    """Exact spectral Restricted Maximum Likelihood (REML) selector (Wood 2011; Reiss & Ogden 2009)."""
+
+    def _select_lambda_idx(self, y_in, d, s, f_p, lam_vec, omega_mat, sm_mat, H_r) -> int:
+        n = len(y_in)
+        s_eps = 1e-10 * max(1.0, float(np.max(s)))
+        pos = s > s_eps
+        if not np.any(pos):
+            return 0
+        q0 = int(np.sum(~pos))
+        y_perp_sq = max(float(np.dot(y_in, y_in) - n * np.dot(d, d)), 0.0)
+        s_pos = s[pos]
+        delta_pos = (s * d - f_p)[pos]
+        # Exact penalized RSS in restricted likelihood:
+        # Q(lam) = y_perp^2 + sum_{s_j>0} n*lam*(s_j d_j - f_{p,j})^2 / (s_j*((1-lam)n + lam*s_j))
+        Q_all = y_perp_sq + n * np.sum(
+            (lam_vec[None, :] * sm_mat[pos, :]) * ((delta_pos ** 2) / s_pos)[:, None],
+            axis=0,
+        )
+        Q_all = np.maximum(Q_all, 1e-300)
+        one_m_om = np.maximum(1.0 - omega_mat[pos, :], 1e-300)
+        reml = 0.5 * max(n - q0, 1) * np.log(Q_all) - 0.5 * np.sum(np.log(one_m_om), axis=0)
+        return int(np.argmin(reml))
+
+
+class GCVGenProf(_GCVSelectMixin, FunctionalEWABSplinePDE):
+    """Ramsay et al. (2007) Generalized Profiling with GCV-selected single lambda."""
+    pass
+
+
+class REMLGenProf(_REMLSelectMixin, FunctionalEWABSplinePDE):
+    """Ramsay et al. (2007) / Wood (2011) Generalized Profiling with exact spectral REML."""
+    pass
+
+
+class NonlinearGCVGenProf(_GCVSelectMixin, NonlinearEWABSplinePDE):
+    """Nonlinear Generalized Profiling (Gauss-Newton) with GCV-selected single lambda."""
+    pass
+
+
+class NonlinearREMLGenProf(_REMLSelectMixin, NonlinearEWABSplinePDE):
+    """Nonlinear Generalized Profiling (Gauss-Newton) with exact spectral REML."""
+    pass
+
+
+class _TwoStageMixin:
+    """Liang & Wu (2008) / Brunel (2008) Two-Stage Penalized Spline Estimator.
+
+    Stage 1: Single-pass thin-plate smoothness EWA B-spline denoiser (1 GEVP, ~0.5-1.5s).
+    Stage 2: One-shot weak-form EIV-debiased PDE parameter regression with exact Stage-2
+             sandwich parameter covariance (J_alpha_EWA = 0, no PDE feedback loop).
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs['max_iter'] = 1
+        kwargs['accelerate'] = False
+        super().__init__(*args, **kwargs)
+        self._stage1_done = False
+
+    def _build_thin_plate_penalty(self) -> np.ndarray:
+        import scipy.sparse as sp
+        P_sm = np.zeros((self.total_n_splines, self.total_n_splines), dtype=float)
+        if self.deg >= 2:
+            for p in range(self.dim):
+                d2 = tuple(2 if i == p else 0 for i in range(self.dim))
+                K_p = self.compute_K_uv(d2, d2)
+                P_sm += K_p.toarray() if sp.issparse(K_p) else np.asarray(K_p, dtype=float)
+                for q in range(p + 1, self.dim):
+                    d11 = tuple(1 if i in (p, q) else 0 for i in range(self.dim))
+                    K_pq = self.compute_K_uv(d11, d11)
+                    P_sm += 2.0 * (K_pq.toarray() if sp.issparse(K_pq) else np.asarray(K_pq, dtype=float))
+        else:
+            for p in range(self.dim):
+                d1 = tuple(1 if i == p else 0 for i in range(self.dim))
+                K_p = self.compute_K_uv(d1, d1)
+                P_sm += K_p.toarray() if sp.issparse(K_p) else np.asarray(K_p, dtype=float)
+        return 0.5 * (P_sm + P_sm.T)
+
+    def _build_penalty_and_force(self, coef_vals: np.ndarray):
+        import scipy.sparse as sp
+        if not hasattr(self, '_P_smooth_ts_') or self._P_smooth_ts_ is None:
+            self._P_smooth_ts_ = self._build_thin_plate_penalty()
+        P_sm = self._P_smooth_ts_
+        if len(self.boundary_conditions) > 0:
+            T_mat = self.T_matrix_.toarray() if sp.issparse(self.T_matrix_) else self.T_matrix_
+            return T_mat.T @ P_sm @ T_mat, -T_mat.T @ (P_sm @ self.d_vec_)
+        return P_sm, np.zeros(self.total_n_splines, dtype=float)
+
+    def _solve_field_ewa_step(self, coef_vals: np.ndarray):
+        if self._stage1_done:
+            return
+        super()._solve_field_ewa_step(coef_vals)
+        self._stage1_done = True
+
+    def fit(self, X, y):
+        self._stage1_done = False
+        self._P_smooth_ts_ = None
+        return super().fit(X, y)
+
+    def compute_asymptotic_variance(self, theta, fit_res, y_fit, force_proj, lam_vec, U, V, s):
+        nl_indices = getattr(self, '_nl_indices', None) or []
+        orig_Fg = {}
+        if nl_indices:
+            self._refresh_nonlinear_operators(self.beta_full_, theta, scheme='gauss_newton')
+            orig_Fg = {idx: self.F_g_dict[idx].copy() for idx in nl_indices}
+            self._in_final_variance = True
+
+        try:
+            if nl_indices:
+                K_tot_I = sum(theta[i] * self._K_I_list[i] for i in range(self._n_ops))
+                for idx in nl_indices:
+                    f_nl = self._f_nl_I_curr[idx]
+                    if np.any(f_nl != 0.0):
+                        invM_fnl = self._M_I_solver(f_nl)
+                        self.F_g_dict[idx] = orig_Fg[idx] + np.asarray(
+                            K_tot_I.T @ invM_fnl, dtype=float
+                        ).ravel()
+
+            n = len(y_fit)
+            T = self._trainable_idx
+            K = len(T)
+            sig2 = fit_res['sigma_est'] ** 2
+            gamma = fit_res['gamma']
+            weights = fit_res['weights']
+            shrinkage_matrix = fit_res['shrinkage_matrix']
+            alpha_ewa = fit_res['alpha_hat']
+            p = len(alpha_ewa)
+
+            d = U.T @ y_fit / n
+            f_p = np.zeros(p) if force_proj is None else force_proj
+            omega_matrix = fit_res['omega_matrix']
+            H_lam = 1.0 - omega_matrix
+            H_s = lam_vec[np.newaxis, :] * shrinkage_matrix
+            H_r = H_s * ((s * d - f_p)[:, np.newaxis])
+
+            Xi, cov_beta_sqrt = self.compute_cov_beta(
+                omega_matrix, weights, H_lam, H_r, V, sig2, n, gamma
+            )
+            _, H_matrices, force_proj_grad = self.compute_pde_projected_operators(
+                theta, V, d, self._omega_dict, self.F_g_dict
+            )
+
+            gram_new = self.compute_theta_system_pde(
+                self._omega_dict,
+                self.beta_full_,
+                theta=theta,
+                sigma=self.sigma_est_,
+                bias_corrected=self.bias_corrected,
+            )[0]
+            J_TT = gram_new[np.ix_(T, T)]
+
+            K_tilde = np.zeros((K, p))
+            for k in range(K):
+                K_tilde[k, :] = H_matrices[k] @ alpha_ewa - force_proj_grad[:, k]
+
+            # Exact Stage-2 sensitivity: Stage 1 field does not depend on theta -> J_alpha_EWA = 0
+            J_alpha_EWA = np.zeros((p, K))
+            A = J_TT
+            K_Xi = K_tilde @ Xi
+            B = (sig2 / n) * (K_Xi @ K_Xi.T)
+            return A, B, cov_beta_sqrt, K_tilde, J_alpha_EWA
+        finally:
+            for idx, vec in orig_Fg.items():
+                self.F_g_dict[idx] = vec
+            if nl_indices:
+                self._in_final_variance = False
+
+
+class TwoStageSpline(_TwoStageMixin, FunctionalEWABSplinePDE):
+    """Two-Stage Penalized Spline (Stage-1 thin-plate EWA + Stage-2 weak-form EIV)."""
+    pass
+
+
+class NonlinearTwoStageSpline(_TwoStageMixin, NonlinearEWABSplinePDE):
+    """Nonlinear Two-Stage Penalized Spline (Stage-1 thin-plate EWA + Stage-2 dual-EIV)."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs['merit_backtracking'] = False
+        super().__init__(*args, **kwargs)
 
 
 # =============================================================================
@@ -135,11 +328,62 @@ def _bump_1d_deriv(x: np.ndarray, center: float, radius: float, order: int, p: i
         val = -2.0 * p * z * (one_m_z2 ** (p - 1)) / radius
     elif order == 2:
         val = (2.0 * p * (one_m_z2 ** (p - 2)) * ((2.0 * p - 1.0) * z * z - 1.0)) / (radius ** 2)
+    elif order == 3:
+        val = (
+            -4.0 * p * (p - 1.0) * z * (one_m_z2 ** (p - 3)) * ((2.0 * p - 1.0) * z * z - 3.0)
+        ) / (radius ** 3)
     else:
         raise ValueError(f"Unsupported derivative order {order}.")
 
     out[inside] = val
     return out
+
+
+def _hermite_obs_moments(sub, y: np.ndarray, sig2: float, eiv_debias: bool):
+    """Returns (phi_obs, d1, d2, d3, poly_deg) for a linear or polynomial NonlinearSubOperator."""
+    if not isinstance(sub, NonlinearSubOperator):
+        return y, np.ones_like(y), np.zeros_like(y), np.zeros_like(y), 1
+
+    assert sub.arg_derivs == ((0, 0),), (
+        f"Weak-SINDy nonlinear sub-operator currently supports u-only arguments; got {sub.arg_derivs}"
+    )
+    phi = np.asarray(sub.eval_fn(y), dtype=float).ravel()
+    d1 = np.asarray(sub.jac_fns[0](y), dtype=float).ravel()
+    d2 = (
+        np.asarray(sub.hess_fns[(0, 0)](y), dtype=float).ravel()
+        if (sub.hess_fns is not None and (0, 0) in sub.hess_fns)
+        else np.zeros_like(y)
+    )
+    deg = int(sub.poly_degree)
+    d3 = np.full_like(y, 6.0) if deg == 3 else np.zeros_like(y)
+    if eiv_debias and sig2 > 0.0:
+        # Exact first-moment Hermite debiasing: y^2 - sig2, y^3 - 3*sig2*y
+        phi = phi - 0.5 * sig2 * d2
+    return phi, d1, d2, d3, deg
+
+
+def _hermite_pair_cov(m1, m2, y: np.ndarray, sig2: float) -> np.ndarray:
+    """Pointwise Hermite error covariance Cov(e_{s1}(y_i), e_{s2}(y_i)) under Gaussian noise sig2."""
+    _, d1a, d2a, d3a, dega = m1
+    _, d1b, d2b, d3b, degb = m2
+    # Exact unbiased moment estimation for common polynomial degrees 1, 2, 3
+    if dega == 1 and degb == 1:
+        return np.full_like(y, sig2)
+    u2_hat = np.maximum(y * y - sig2, 0.0)
+    if dega == 2 and degb == 2:
+        return 4.0 * u2_hat * sig2 + 2.0 * (sig2 ** 2)
+    if dega == 3 and degb == 3:
+        u4_hat = np.maximum((y ** 4) - 6.0 * sig2 * (y ** 2) + 3.0 * (sig2 ** 2), 0.0)
+        return 9.0 * u4_hat * sig2 + 18.0 * u2_hat * (sig2 ** 2) + 6.0 * (sig2 ** 3)
+    if {dega, degb} == {1, 2}:
+        return 2.0 * y * sig2
+    if {dega, degb} == {1, 3}:
+        return 3.0 * u2_hat * sig2
+    if {dega, degb} == {2, 3}:
+        u3_hat = (y ** 3) - 3.0 * sig2 * y
+        return 6.0 * u3_hat * sig2 + 6.0 * y * (sig2 ** 2)
+    # Generic 2nd-order Hermite approximation
+    return sig2 * (d1a * d1b) + 0.5 * (sig2 ** 2) * (d2a * d2b) + (sig2 ** 3 / 6.0) * (d3a * d3b)
 
 
 def _delaunay_quadrature_weights(X: np.ndarray) -> np.ndarray:
@@ -172,29 +416,52 @@ def fit_weak_sindy_2d(
     eiv_debias: bool = False,
 ):
     """2D Weak-SINDy on scattered points with Delaunay weights & overlap-aware SEs.
-    Supports both constant-coefficient derivative-tuple keys and FunctionalEWABSplinePDE
-    Operator/SubOperator lists (including piecewise-constant spatial weights).
+    Supports constant-coefficient derivative-tuple keys, FunctionalEWABSplinePDE
+    Operator/SubOperator lists (including piecewise-constant spatial weights), and
+    NonlinearOperator/NonlinearSubOperator PDEs with exact Hermite dual EIV debiasing.
     """
     t0 = time.perf_counter()
     w_quad = _delaunay_quadrature_weights(X)
     (x0, x1), (y0, y1) = domain
 
-    # Precompute spatial weights and detect piecewise-constant subdomain indicators
-    # for functional operators so test bumps do not cross jump discontinuities in
-    # derivative terms (where integration by parts would omit an interface jump).
+    has_nonlinear = False
+    max_order = 0
     sub_weights = {}
     pw_const_deriv_weights = []
     if operators is not None:
         for op_idx, op in enumerate(operators):
             for s_idx, sub in enumerate(op.sub_operators):
+                if isinstance(sub, NonlinearSubOperator):
+                    has_nonlinear = True
+                    max_order = max(max_order, sub.deriv_u[0], sub.deriv_u[1])
+                else:
+                    max_order = max(
+                        max_order,
+                        sub.deriv_u[0] + sub.deriv_v[0],
+                        sub.deriv_u[1] + sub.deriv_v[1],
+                    )
                 if sub.weight_fn is not None:
                     wv = np.asarray(sub.weight_fn(X), dtype=float).ravel()
                     sub_weights[(op_idx, s_idx)] = wv
-                    if sum(sub.deriv_v) > 0 and len(np.unique(np.round(wv, 10))) <= 10:
+                    if (
+                        not isinstance(sub, NonlinearSubOperator)
+                        and sum(sub.deriv_v) > 0
+                        and len(np.unique(np.round(wv, 10))) <= 10
+                    ):
                         pw_const_deriv_weights.append(wv)
         if pw_const_deriv_weights:
             radius_frac = min(radius_frac, 0.10)
             n_test_1d = max(n_test_1d, 16)
+    else:
+        for dx_o, dy_o in coef_keys:
+            max_order = max(max_order, dx_o, dy_o)
+
+    if max_order >= 3:
+        bump_power = max(bump_power, 5)
+    if has_nonlinear:
+        # Wider test support prevents Delaunay quadrature bias on steep nonlinear fronts/solitons
+        # (following Messenger & Bortz 2021 test-function support sizing).
+        radius_frac = max(radius_frac, 0.22)
 
     rx, ry = radius_frac * (x1 - x0), radius_frac * (y1 - y0)
     centers = [
@@ -204,9 +471,98 @@ def fit_weak_sindy_2d(
     ]
 
     m_ops = len(coef_keys)
-    Phi_ops = [[] for _ in range(m_ops)]
     Phi_00 = []
 
+    if not has_nonlinear:
+        # Exact original linear/functional path (preserves bit-for-bit parity on linear suites)
+        Phi_ops = [[] for _ in range(m_ops)]
+        for cx, cy in centers:
+            bx0 = _bump_1d_deriv(X[:, 0], cx, rx, 0, bump_power)
+            by0 = _bump_1d_deriv(X[:, 1], cy, ry, 0, bump_power)
+            psi00 = bx0 * by0
+            inside = psi00 > 0.0
+            if np.count_nonzero(inside) < 10:
+                continue
+            if pw_const_deriv_weights and any(np.ptp(wv[inside]) > 1e-10 for wv in pw_const_deriv_weights):
+                continue
+
+            Phi_00.append(w_quad * psi00)
+            bx_c, by_c = {0: bx0}, {0: by0}
+
+            if operators is not None:
+                for op_idx, op in enumerate(operators):
+                    row_op = np.zeros(len(X), dtype=float)
+                    for s_idx, sub in enumerate(op.sub_operators):
+                        dx_o = sub.deriv_u[0] + sub.deriv_v[0]
+                        dy_o = sub.deriv_u[1] + sub.deriv_v[1]
+                        if dx_o not in bx_c:
+                            bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
+                        if dy_o not in by_c:
+                            by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
+                        sign = -1.0 if (sum(sub.deriv_v) % 2 == 1) else 1.0
+                        term = sign * sub.coeff * w_quad * bx_c[dx_o] * by_c[dy_o]
+                        if (op_idx, s_idx) in sub_weights:
+                            term = term * sub_weights[(op_idx, s_idx)]
+                        row_op += term
+                    Phi_ops[op_idx].append(row_op)
+            else:
+                for op_idx, key in enumerate(coef_keys):
+                    dx_o, dy_o = key
+                    if dx_o not in bx_c:
+                        bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
+                    if dy_o not in by_c:
+                        by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
+                    sign = -1.0 if ((dx_o + dy_o) % 2 == 1) else 1.0
+                    Phi_ops[op_idx].append(sign * w_quad * bx_c[dx_o] * by_c[dy_o])
+
+        Phi_mats = [np.vstack(Phi_ops[i]) for i in range(m_ops)]
+        Phi_00_mat = np.vstack(Phi_00)
+        M_test = Phi_00_mat.shape[0]
+
+        Z = np.column_stack([P @ y for P in Phi_mats])
+        g_ws = (Phi_00_mat @ force_fn(X)) if (force_fn is not None) else np.zeros(M_test)
+
+        T = list(trainable_idx)
+        Tc = [i for i in range(m_ops) if i not in T]
+        theta_fixed = init_vals[Tc]
+
+        G_raw = Z.T @ Z
+        v_vec = Z.T @ g_ws
+        theta_T_ols = np.linalg.solve(G_raw[np.ix_(T, T)], v_vec[T] - G_raw[np.ix_(T, Tc)] @ theta_fixed)
+        theta_full = init_vals.copy()
+        theta_full[T] = theta_T_ols
+
+        L_mat = sum(theta_full[a] * Phi_mats[a] for a in range(m_ops))
+        resid = L_mat @ y - g_ws
+        sig2_hat = float(np.dot(resid, resid)) / max(float(np.sum(L_mat ** 2)), 1e-12)
+        sig2_hat *= M_test / max(M_test - len(T), 1)
+
+        if eiv_debias:
+            G_bias = sig2_hat * np.array(
+                [[float(np.sum(Phi_mats[a] * Phi_mats[b])) for b in range(m_ops)] for a in range(m_ops)]
+            )
+            try:
+                mu_max = float(np.max(eigh(G_bias[np.ix_(T, T)], G_raw[np.ix_(T, T)], eigvals_only=True)))
+            except np.linalg.LinAlgError:
+                mu_max = np.inf
+            eta = 1.0 if mu_max <= 0.95 else (0.95 / mu_max if (np.isfinite(mu_max) and mu_max > 0.0) else 0.0)
+            G_use = G_raw - eta * G_bias
+            theta_T = np.linalg.solve(G_use[np.ix_(T, T)], v_vec[T] - G_use[np.ix_(T, Tc)] @ theta_fixed)
+            theta_full[T] = theta_T
+            L_mat = sum(theta_full[a] * Phi_mats[a] for a in range(m_ops))
+            resid = L_mat @ y - g_ws
+            sig2_hat = float(np.dot(resid, resid)) / max(float(np.sum(L_mat ** 2)), 1e-12)
+            sig2_hat *= M_test / max(M_test - len(T), 1)
+        else:
+            G_use = G_raw
+
+        A_inv = np.linalg.inv(G_use[np.ix_(T, T)])
+        ZTL = Z[:, T].T @ L_mat
+        cov_theta = A_inv @ (sig2_hat * (ZTL @ ZTL.T)) @ A_inv.T
+        return theta_full, cov_theta, time.perf_counter() - t0
+
+    # --- Nonlinear Weak-SINDy path (supports Burgers, KdV, Allen-Cahn, general polynomial PDEs) ---
+    Phi_subs = [[[] for _ in op.sub_operators] for op in operators]
     for cx, cy in centers:
         bx0 = _bump_1d_deriv(X[:, 0], cx, rx, 0, bump_power)
         by0 = _bump_1d_deriv(X[:, 1], cy, ry, 0, bump_power)
@@ -219,77 +575,84 @@ def fit_weak_sindy_2d(
 
         Phi_00.append(w_quad * psi00)
         bx_c, by_c = {0: bx0}, {0: by0}
-
-        if operators is not None:
-            for op_idx, op in enumerate(operators):
-                row_op = np.zeros(len(X), dtype=float)
-                for s_idx, sub in enumerate(op.sub_operators):
+        for op_idx, op in enumerate(operators):
+            for s_idx, sub in enumerate(op.sub_operators):
+                if isinstance(sub, NonlinearSubOperator):
+                    dx_o, dy_o = sub.deriv_u[0], sub.deriv_u[1]
+                    sign = 1.0
+                else:
                     dx_o = sub.deriv_u[0] + sub.deriv_v[0]
                     dy_o = sub.deriv_u[1] + sub.deriv_v[1]
-                    if dx_o not in bx_c:
-                        bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
-                    if dy_o not in by_c:
-                        by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
                     sign = -1.0 if (sum(sub.deriv_v) % 2 == 1) else 1.0
-                    term = sign * sub.coeff * w_quad * bx_c[dx_o] * by_c[dy_o]
-                    if (op_idx, s_idx) in sub_weights:
-                        term = term * sub_weights[(op_idx, s_idx)]
-                    row_op += term
-                Phi_ops[op_idx].append(row_op)
-        else:
-            for op_idx, key in enumerate(coef_keys):
-                dx_o, dy_o = key
                 if dx_o not in bx_c:
                     bx_c[dx_o] = _bump_1d_deriv(X[:, 0], cx, rx, dx_o, bump_power)
                 if dy_o not in by_c:
                     by_c[dy_o] = _bump_1d_deriv(X[:, 1], cy, ry, dy_o, bump_power)
-                sign = -1.0 if ((dx_o + dy_o) % 2 == 1) else 1.0
-                Phi_ops[op_idx].append(sign * w_quad * bx_c[dx_o] * by_c[dy_o])
+                term = sign * sub.coeff * w_quad * bx_c[dx_o] * by_c[dy_o]
+                if (op_idx, s_idx) in sub_weights:
+                    term = term * sub_weights[(op_idx, s_idx)]
+                Phi_subs[op_idx][s_idx].append(term)
 
-    Phi_mats = [np.vstack(Phi_ops[i]) for i in range(m_ops)]
+    Phi_sub_mats = [[np.vstack(rows) for rows in op_rows] for op_rows in Phi_subs]
     Phi_00_mat = np.vstack(Phi_00)
     M_test = Phi_00_mat.shape[0]
-
-    Z = np.column_stack([P @ y for P in Phi_mats])
     g_ws = (Phi_00_mat @ force_fn(X)) if (force_fn is not None) else np.zeros(M_test)
+
+    # Model-free local noise variance estimate for nonlinear Hermite debiasing & SEs
+    sig2_hat = float(util.gsj_est(X, y) ** 2)
+    sub_moments = [
+        [_hermite_obs_moments(sub, y, sig2_hat, eiv_debias=eiv_debias) for sub in op.sub_operators]
+        for op in operators
+    ]
+    Z = np.column_stack([
+        sum(P_s @ m_s[0] for P_s, m_s in zip(Phi_sub_mats[a], sub_moments[a]))
+        for a in range(m_ops)
+    ])
 
     T = list(trainable_idx)
     Tc = [i for i in range(m_ops) if i not in T]
     theta_fixed = init_vals[Tc]
-
     G_raw = Z.T @ Z
     v_vec = Z.T @ g_ws
-    theta_T_ols = np.linalg.solve(G_raw[np.ix_(T, T)], v_vec[T] - G_raw[np.ix_(T, Tc)] @ theta_fixed)
     theta_full = init_vals.copy()
-    theta_full[T] = theta_T_ols
-
-    L_mat = sum(theta_full[a] * Phi_mats[a] for a in range(m_ops))
-    resid = L_mat @ y - g_ws
-    sig2_hat = float(np.dot(resid, resid)) / max(float(np.sum(L_mat ** 2)), 1e-12)
-    sig2_hat *= M_test / max(M_test - len(T), 1)
 
     if eiv_debias:
-        G_bias = sig2_hat * np.array(
-            [[float(np.sum(Phi_mats[a] * Phi_mats[b])) for b in range(m_ops)] for a in range(m_ops)]
-        )
+        G_bias = np.zeros((m_ops, m_ops), dtype=float)
+        for a in range(m_ops):
+            for b in range(a, m_ops):
+                val = 0.0
+                for P_a, m_a in zip(Phi_sub_mats[a], sub_moments[a]):
+                    for P_b, m_b in zip(Phi_sub_mats[b], sub_moments[b]):
+                        c_ab = _hermite_pair_cov(m_a, m_b, y, sig2_hat)
+                        val += float(np.sum((P_a * P_b) * c_ab[None, :]))
+                G_bias[a, b] = G_bias[b, a] = val
         try:
             mu_max = float(np.max(eigh(G_bias[np.ix_(T, T)], G_raw[np.ix_(T, T)], eigvals_only=True)))
         except np.linalg.LinAlgError:
             mu_max = np.inf
         eta = 1.0 if mu_max <= 0.95 else (0.95 / mu_max if (np.isfinite(mu_max) and mu_max > 0.0) else 0.0)
         G_use = G_raw - eta * G_bias
-        theta_T = np.linalg.solve(G_use[np.ix_(T, T)], v_vec[T] - G_use[np.ix_(T, Tc)] @ theta_fixed)
-        theta_full[T] = theta_T
-        L_mat = sum(theta_full[a] * Phi_mats[a] for a in range(m_ops))
-        resid = L_mat @ y - g_ws
-        sig2_hat = float(np.dot(resid, resid)) / max(float(np.sum(L_mat ** 2)), 1e-12)
-        sig2_hat *= M_test / max(M_test - len(T), 1)
     else:
         G_use = G_raw
 
+    theta_T = np.linalg.solve(G_use[np.ix_(T, T)], v_vec[T] - G_use[np.ix_(T, Tc)] @ theta_fixed)
+    theta_full[T] = theta_T
+
+    # Exact overlap-aware heteroskedastic Hermite sandwich covariance for theta_T
     A_inv = np.linalg.inv(G_use[np.ix_(T, T)])
-    ZTL = Z[:, T].T @ L_mat
-    cov_theta = A_inv @ (sig2_hat * (ZTL @ ZTL.T)) @ A_inv.T
+    Q_subs = [[Z[:, T].T @ P_s for P_s in Phi_sub_mats[a]] for a in range(m_ops)]
+    meat = np.zeros((len(T), len(T)), dtype=float)
+    for a in range(m_ops):
+        for b in range(m_ops):
+            w_ab = float(theta_full[a] * theta_full[b])
+            if w_ab == 0.0:
+                continue
+            for Q_a, m_a in zip(Q_subs[a], sub_moments[a]):
+                for Q_b, m_b in zip(Q_subs[b], sub_moments[b]):
+                    c_ab = _hermite_pair_cov(m_a, m_b, y, sig2_hat)
+                    meat += w_ab * ((Q_a * c_ab[None, :]) @ Q_b.T)
+    meat = 0.5 * (meat + meat.T)
+    cov_theta = A_inv @ meat @ A_inv.T
     return theta_full, cov_theta, time.perf_counter() - t0
 
 
@@ -834,7 +1197,10 @@ def plot_baseline_summary(
 # =============================================================================
 # 4. Drop-In Notebook / CLI Experiment Function (Mirrors LinearPDEExp.ipynb)
 # =============================================================================
-def _run_seed_all(seed, bench_name, n_train, sigma_frac, deg, weak_form, bias_corrected, x_all, y_all, sigma_true):
+def _run_seed_all(
+    seed, bench_name, n_train, sigma_frac, deg, weak_form, bias_corrected, x_all, y_all, sigma_true,
+    include_extra_baselines: bool = True,
+):
     logging.disable(logging.CRITICAL)
     mod = importlib.import_module(bench_name)
     params = {k: v['default'] for k, v in mod.PDE_PARAMS.items()}
@@ -860,13 +1226,30 @@ def _run_seed_all(seed, bench_name, n_train, sigma_frac, deg, weak_form, bias_co
         **pde_kwargs,
     )
 
-    ewa_cls = FunctionalEWABSplinePDE if 'operators' in pde_kwargs else EWABSplinePDE
-    spline_specs = [
-        ("EWA (Ours)",       lambda: ewa_cls(**common)),
-        ("GenProf-GCV",      lambda: GCVGenProf(**common)),
-        ("GenProf-Fix(0.05)", lambda: FixedLambdaGenProf(fixed_lambda=0.05, **common)),
-        ("GenProf-Fix(0.95)", lambda: FixedLambdaGenProf(fixed_lambda=0.95, **common)),
-    ]
+    is_nonlinear = any(
+        isinstance(op, NonlinearOperator) for op in (pde_kwargs.get('operators') or ())
+    ) or any(k in pde_kwargs for k in ('linearization', 'free_boundaries', 'test_bc_orders'))
+
+    if is_nonlinear:
+        gn_kw = {**common, 'linearization': 'gauss_newton'}
+        pic_kw = {**common, 'linearization': 'picard'}
+        spline_specs = [
+            ("EWA-GN (Ours)",   lambda: NonlinearEWABSplinePDE(**gn_kw)),
+            ("EWA-Picard",      lambda: NonlinearEWABSplinePDE(**pic_kw)),
+            ("GenProf-REML",    lambda: NonlinearREMLGenProf(**gn_kw)),
+            ("GenProf-GCV",     lambda: NonlinearGCVGenProf(**gn_kw)),
+            ("TwoStage-Spline", lambda: NonlinearTwoStageSpline(**gn_kw)),
+        ]
+    else:
+        ewa_cls = FunctionalEWABSplinePDE if 'operators' in pde_kwargs else EWABSplinePDE
+        spline_specs = [
+            ("EWA (Ours)",        lambda: ewa_cls(**common)),
+            *([("GenProf-REML",   lambda: REMLGenProf(**common))] if include_extra_baselines else []),
+            ("GenProf-GCV",       lambda: GCVGenProf(**common)),
+            *([("TwoStage-Spline", lambda: TwoStageSpline(**common))] if include_extra_baselines else []),
+            ("GenProf-Fix(0.05)", lambda: FixedLambdaGenProf(fixed_lambda=0.05, **common)),
+            ("GenProf-Fix(0.95)", lambda: FixedLambdaGenProf(fixed_lambda=0.95, **common)),
+        ]
 
     seed_rows = {}
     ref_model = None
@@ -923,9 +1306,10 @@ def compare_baselines(
     b: int = 1,
     n_jobs: int = -1,
     save_dir: str = "./output/Baselines",
-    show = None
+    show = None,
+    include_extra_baselines: bool = True,
 ):
-    """Drop-in replacement for `hypothesis` in LinearPDEExp.ipynb."""
+    """Drop-in replacement for `hypothesis` in LinearPDEExp.ipynb (supports linear, functional, and nonlinear PDEs)."""
     mod = importlib.import_module(bench)
     params = {k: v['default'] for k, v in mod.PDE_PARAMS.items()}
     domain, pde_kwargs, true_params = mod.setup_config_func(params)
@@ -936,14 +1320,25 @@ def compare_baselines(
     sigma_true = float(np.std(y_all) * sf)
 
     out = Parallel(n_jobs=n_jobs)(
-        delayed(_run_seed_all)(s, bench, n, sf, deg, bool(w), bool(b), x_all, y_all, sigma_true)
+        delayed(_run_seed_all)(
+            s, bench, n, sf, deg, bool(w), bool(b), x_all, y_all, sigma_true, include_extra_baselines
+        )
         for s in range(n_iter)
     )
 
     method_names = list(out[0].keys())
     res_dict = {}
     param_dict = {}
-    model_cls = FunctionalEWABSplinePDE if 'operators' in pde_kwargs else EWABSplinePDE
+    is_nonlinear = any(
+        isinstance(op, NonlinearOperator) for op in (pde_kwargs.get('operators') or ())
+    ) or any(k in pde_kwargs for k in ('linearization', 'free_boundaries', 'test_bc_orders'))
+    if is_nonlinear:
+        model_cls = NonlinearEWABSplinePDE
+    elif 'operators' in pde_kwargs:
+        model_cls = FunctionalEWABSplinePDE
+    else:
+        model_cls = EWABSplinePDE
+
     for mname in method_names:
         df_m = pd.DataFrame([o[mname] for o in out])
         df_m.index.name = "iter"
@@ -972,6 +1367,25 @@ def compare_baselines(
         show=show
     )
     return res, param_dict
+
+
+def compare_nonlinear_baselines(
+    bench: str,
+    n: int = 3000,
+    n_iter: int = 20,
+    sf: float = 0.1,
+    deg: int = 3,
+    w: int = 1,
+    b: int = 1,
+    n_jobs: int = -1,
+    save_dir: str = "./output/BaselinesNonlinear",
+    show=None,
+):
+    """Convenience wrapper for nonlinear PDE benchmarks (defaults to weak_form=1)."""
+    return compare_baselines(
+        bench=bench, n=n, n_iter=n_iter, sf=sf, deg=deg, w=w, b=b,
+        n_jobs=n_jobs, save_dir=save_dir, show=show, include_extra_baselines=True,
+    )
 
 
 if __name__ == "__main__":

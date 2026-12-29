@@ -297,7 +297,25 @@ class EWABSplinePDE(
         m = G_norm.shape[0]
         if getattr(self, '_L_G_', None) is None:
             G_dense = G_norm.toarray() if sp.issparse(G_norm) else np.asarray(G_norm, dtype=float)
-            self._L_G_ = np.linalg.cholesky(G_dense)
+            G_dense = 0.5 * (G_dense + G_dense.T)
+            L_G = None
+            G_stab = G_dense
+            tr_scale = max(float(np.trace(G_dense)) / max(m, 1), 1.0)
+            for jitter in (0.0, 1e-12, 1e-10, 1e-8, 1e-6):
+                G_try = G_dense if jitter == 0.0 else (G_dense + (jitter * tr_scale) * np.eye(m))
+                try:
+                    L_G = np.linalg.cholesky(G_try)
+                    G_stab = G_try
+                    break
+                except np.linalg.LinAlgError:
+                    continue
+            if L_G is None:
+                eig_g, vec_g = np.linalg.eigh(G_dense)
+                eig_g = np.maximum(eig_g, 1e-10 * tr_scale)
+                G_stab = (vec_g * eig_g[None, :]) @ vec_g.T
+                L_G = np.linalg.cholesky(0.5 * (G_stab + G_stab.T))
+            self._L_G_ = L_G
+            self._G_soft_stab_ = G_stab
 
             P_tr = float(penalty_matrix.diagonal().sum() if sp.issparse(penalty_matrix) else np.trace(penalty_matrix))
             bc_tr = float(self.P_bc_.diagonal().sum())
@@ -305,6 +323,7 @@ class EWABSplinePDE(
             self._P_bc_scaled_ = scale_bc * self.P_bc_
             self._v_bc_scaled_ = scale_bc * self.v_bc_
 
+        G_use = getattr(self, '_G_soft_stab_', G_norm)
         tau_grid = (
             np.asarray(self.bc_tau_grid, dtype=float)
             if self.bc_tau_grid is not None
@@ -320,9 +339,9 @@ class EWABSplinePDE(
             v_k = forcing_vector + tau * self._v_bc_scaled_ if tau > 0.0 else forcing_vector
             if (self.max_eigfunc is not None) and (m > 3000):
                 k_eig = min(min(self.max_eigfunc, m - 1), 3000)
-                evals, evecs = util.compute_smallest_eigenvectors(P_k, G_norm, k_eig)
+                evals, evecs = util.compute_smallest_eigenvectors(P_k, G_use, k_eig)
             else:
-                evals, evecs = util.orthogonalize_basis(G_norm, P_k)
+                evals, evecs = util.orthogonalize_basis(G_use, P_k)
             s_k = np.maximum(evals, 0.0)
             U_k = self.B_data_reduced_ @ evecs
             f_p_k = evecs.T @ v_k
@@ -439,6 +458,7 @@ class EWABSplinePDE(
         self.add_boundary_conditions(self.boundary_conditions)
         self._use_soft_bc = (self.bc_mode == "soft") and (self.P_bc_ is not None)
         self._L_G_ = None
+        self._G_soft_stab_ = None
 
         # Project Data Loss into the Unconstrained Space
         if len(self.boundary_conditions) > 0:
